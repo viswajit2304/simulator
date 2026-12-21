@@ -22,13 +22,13 @@ The directed edges are SPSC rings:
 
 | Ring | Producer | Consumer | Payload |
 |---|---|---|---|
-| `feed_ring` | Feed | Engine | Market `OrderMsg` plus enqueue TSC |
-| `top_ring` | Engine | Strategy | `BookTop` plus enqueue TSC |
-| `risk_ring` | Strategy | Risk | Strategy order/cancel intent plus enqueue TSC |
-| `order_ring` | Risk | Engine | Approved strategy order/cancel plus enqueue TSC |
-| `trade_ring` | Engine | Analytics | `Trade` plus enqueue TSC |
+| `feed_ring` | Feed | Engine | Market `OrderMsg` plus original feed event sequence/counter timestamp |
+| `top_ring` | Engine | Strategy | `BookTop` plus original feed event sequence/counter timestamp |
+| `risk_ring` | Strategy | Risk | Strategy order/cancel intent plus original feed event sequence/counter timestamp |
+| `order_ring` | Risk | Engine | Approved strategy order/cancel plus original feed event sequence/counter timestamp |
+| `trade_ring` | Engine | Analytics | `Trade` plus enqueue counter timestamp |
 
-The engine also returns feed-to-engine latency through a `std::promise<LatSummary>`, and analytics returns final P&L through a `std::promise<PnLTracker::Stats>`.
+The engine also returns market-update-to-applied-action latency through a `std::promise<LatSummary>`, and analytics returns final P&L through a `std::promise<PnLTracker::Stats>`.
 
 ## Per-stage responsibilities
 
@@ -125,35 +125,85 @@ This design is lock-free and suitable for true fan-in/fan-out, but it costs more
 
 ## Cache padding and false sharing
 
-`cache.hpp` defines `kCacheLineSize = 64` and `CachePadded<T>`. The code hard-codes 64 bytes because that is the relevant cache-line size on the target x86-64/AMD EPYC class machines and avoids MSVC warnings around `std::hardware_destructive_interference_size` ABI stability.
+`cache.hpp` uses 64-byte separation on x86 and conservative 128-byte separation on ARM64 (including Apple Silicon), with `CachePadded<T>` to keep independently written indices apart.
 
 Padding is not decorative. In a queue, one thread repeatedly writes a producer index and another repeatedly writes a consumer index. If both variables share one line, MESI coherency bounces that line between cores. Separating them lets each core keep ownership of the line it writes most often.
 
 ## Thread pinning, topology and NUMA
 
-`affinity.hpp` discovers physical cores with `GetLogicalProcessorInformationEx(RelationProcessorCore)` and identifies SMT siblings. `main.cpp` pins the five hot stages to the first logical CPU of successive physical cores and boosts thread priority. On the measured AMD EPYC 9V74, the machine has 8 physical cores, 16 logical CPUs, SMT enabled and one NUMA node, so each stage can run on a distinct physical core.
+`affinity.hpp` has native backends for Linux and Windows. Linux discovers the
+calling thread's allowed CPU set with `pthread_getaffinity_np`, using dynamically
+sized CPU masks. It groups those CPUs by sysfs core sibling lists, so taskset and
+container cpusets are respected even when CPU IDs are sparse. Windows enumerates
+cores in the current processor group and filters by the thread's allowed mask.
 
-Pinning reduces migration-driven cache misses and scheduler jitter. It does not eliminate all operating-system noise: Windows can still preempt a thread, and feed pacing can create bursts after stalls. That is why the full application can show a 110 ns median hand-off and millisecond tail samples in the same run.
+macOS exposes physical/logical counts via `sysctl`, but the implementation does
+not invent a physical-to-logical mapping or claim exact CPU binding. Its stages
+run under the OS scheduler. All platforms report actual pinned-stage counts and
+placement failures. Linux priority boosts are best effort nice adjustments;
+permission failure leaves normal scheduling, with no root or realtime policy
+required. The benchmarks use `ScopedAffinity` so later unpinned experiments do
+not inherit a previous binding, and skip unavailable placement comparisons.
 
-`numa_alloc_onnode()` wraps `VirtualAllocExNuma` for systems where ring buffers or large hot data structures should be allocated on a specific node. On a single-node machine it behaves like normal committed virtual memory, but keeping the abstraction in core makes the intended ownership model explicit.
+The optional NUMA helper uses `VirtualAllocExNuma` on Windows, or `mmap` plus
+`mbind` on Linux. A denied Linux memory policy returns null explicitly. macOS
+supports only default-node allocation. The simulator itself allocates its rings
+with ordinary `make_unique`, so NUMA policy privileges are not required.
 
 ## Shutdown protocol
 
-Shutdown uses cascading atomic done flags:
+Shutdown uses cascading atomic done flags to drain the feedback loop:
 
-1. Feed drains its configured synthetic stream, then sets `feed_done` with release ordering.
-2. Engine exits only after `feed_done` is visible and both feed/order inputs remain empty through a settle window, then sets `engine_done`.
-3. Strategy exits after `engine_done` and an empty top ring, then sets `strategy_done`.
-4. Risk exits after `strategy_done` and an empty risk ring, then sets `risk_done`.
-5. Analytics exits after `engine_done` and an empty trade ring, then fulfills the P&L promise.
+1. Feed publishes its final event, then releases `feed_done`.
+2. Engine drains the feed and releases `market_done`: no more top snapshots.
+   It remains alive to apply strategy responses.
+3. Strategy drains the top ring, publishes all intents, then releases `strategy_done`.
+4. Risk drains the intent ring, forwards all approved actions, then releases `risk_done`.
+5. Engine observes `risk_done`, drains the approved-order ring, then releases
+   `engine_done` and finalizes reaction latency.
+6. Analytics drains trades after `engine_done` and fulfills the P&L promise.
 
-Each stage drains its input before declaring completion. This matters because losing a late trade would corrupt P&L, and losing a late cancel could leave stale strategy orders resting in the simulated book.
+The independent `market_done` signal breaks the shutdown dependency cycle.
+The engine no longer uses an idle-spin settle window that could miss delayed
+responses. Approved late actions remain part of the latency distribution.
 
 ## Latency measurement
 
-Each hand-off wrapper carries a TSC timestamp taken at enqueue time. The engine samples `rdtsc()` when it dequeues feed messages, subtracts the enqueue timestamp, and converts cycles to nanoseconds through `TscClock`, which calibrates TSC against `QueryPerformanceCounter` at startup. Samples are recorded into `LatencyHistogram`, which pre-reserves storage and sorts at the end to report p50, p99, p99.9, max and mean.
+`ReactionOrigin` carries a feed sequence number and the counter timestamp taken
+immediately before the feed's first enqueue attempt, after generation/pacing.
+The engine applies the market event and attaches that same origin to its
+throttled snapshot. Strategy copies the origin to every cancel/new quote;
+risk forwards it unchanged. This measures queueing, book processing, strategy
+calculation, risk checks, and return to the book.
 
-The feed-to-engine measurement is intentionally an end-to-end application metric: it includes real scheduling and pacing behavior at the offered load. For pure unloaded queue cost, use a dedicated queue micro-benchmark; do not interpret the full-pipeline p99.9 as the intrinsic SPSC queue latency.
+The engine reads the end timestamp immediately after `add_limit()` returns for
+an accepted strategy quote, or after `cancel()` successfully removes an order.
+On x86 with invariant TSC and RDTSCP, these boundaries use ordered TSC reads
+with fences; the counter is calibrated against QPC on Windows and steady_clock
+on Linux/macOS. Other CPUs, including Apple Silicon, use monotonic nanoseconds
+with a conversion factor of one. CPU capability detection prevents unsupported
+TSC instructions from executing. `TscClock` retains its historical API name.
+JSON exposes `clock_backend`, `clock_ticks_per_ns` and a nullable legacy
+`tsc_cycles_per_ns`; non-TSC runs must not be labeled as hardware cycle timing.
+The endpoint is completion in
+the engine-owned book, not a fill or cross-core acknowledgment. Rejections and
+no-op cancels are not successful actions and do not create samples. A reversed
+clock sample is counted and discarded rather than clamped to a false zero.
+
+The distribution is **per applied action**: all successful quotes and cancels
+from a snapshot contribute separately. The existing snapshot cadence is every
+50 feed events. The origin is the event triggering that snapshot, so earlier
+49 events are not individually measured. Snapshots can be dropped on a full top
+ring; published/dropped counters make this sampling visible. No action means
+no sample. Risk rejections, post-only rejections, cap drops and cancel no-ops
+are separate counters; they must not be interpreted as low-latency successes.
+
+Console, live EWMA, JSON and HTML use this definition. JSON schema version 2
+labels `latency_ns.kind` as `market_to_action` and exports counts and endpoint
+metadata. Legacy dashboard data has no such kind and is not displayed as
+end-to-end latency. Historical feed-hop and queue benchmark values remain
+separate measurements. The final p50/p99/p99.9/max/mean are computed only after
+all approved responses have been applied or rejected by the engine.
 
 ## Trading interpretation
 

@@ -46,6 +46,8 @@ function Run-Exe($name, [string[]]$exeArgs) {
 # --- 2. Tests ---------------------------------------------------------------
 Section "2/5  UNIT TESTS"
 Run-Exe "qmm_tests.exe" @()
+Run-Exe "qmm_pipeline_tests.exe" @()
+Run-Exe "qmm_platform_tests.exe" @()
 
 # --- 3. Simulator -----------------------------------------------------------
 Section "3/5  MARKET-MAKING SIMULATOR  (--events $Events --rate $Rate)"

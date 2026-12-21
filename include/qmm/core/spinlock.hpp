@@ -24,9 +24,7 @@
 // =============================================================================
 #include <atomic>
 
-#if defined(_MSC_VER)
-  #include <intrin.h>   // _mm_pause
-#endif
+#include "qmm/core/cpu.hpp"
 
 namespace qmm::core {
 
@@ -43,7 +41,7 @@ public:
             //    free again, THEN retry the exchange. This is the "test-and-
             //    test-and-set" part -- readers don't fight over the cache line.
             while (flag_.load(std::memory_order_relaxed)) {
-                cpu_pause();
+                cpu_relax();
             }
         }
     }
@@ -60,12 +58,6 @@ public:
     }
 
 private:
-    static void cpu_pause() noexcept {
-#if defined(_MSC_VER)
-        _mm_pause();
-#endif
-    }
-
     // Kept on its own cache line so a contended lock doesn't false-share with
     // whatever the owning object stores next to it.
     alignas(64) std::atomic<bool> flag_{false};

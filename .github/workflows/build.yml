@@ -1,0 +1,21 @@
+name: Build and test
+on: [push, pull_request]
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build --config Release --parallel
+      - run: ctest --test-dir build -C Release --output-on-failure
+      - name: Simulator smoke test
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            build/Release/qmm_sim.exe --events 20000 --rate 0 --no-pin --metrics-out build/smoke.json
+          else
+            build/qmm_sim --events 20000 --rate 0 --no-pin --metrics-out build/smoke.json
+          fi

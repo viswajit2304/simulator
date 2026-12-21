@@ -353,7 +353,7 @@
     <section id="dataMessage" class="message" role="status"></section>
 
     <section class="stats" aria-label="Key performance indicators">
-      <article class="card stat"><div class="label">Feed→engine p50</div><div id="kpiP50" class="value cyan">—</div><div class="hint">nanoseconds</div></article>
+      <article class="card stat"><div class="label">End-to-end action p50</div><div id="kpiP50" class="value cyan">—</div><div id="latencyHint" class="hint">nanoseconds per applied action</div></article>
       <article class="card stat"><div class="label">Throughput</div><div id="kpiThroughput" class="value cyan">—</div><div class="hint">M events / second</div></article>
       <article class="card stat"><div class="label">Our fills</div><div id="kpiFills" class="value">—</div><div class="hint">passive executions</div></article>
       <article class="card stat"><div class="label">Final position</div><div id="kpiPosition" class="value">—</div><div class="hint">inventory units</div></article>
@@ -370,18 +370,18 @@
             <div><h2>Equity curve</h2><p>Mark-to-market equity over the simulation run.</p></div>
             <span id="equityBadge" class="badge">Simulator</span>
           </div>
-          <div id="equityPlaceholder" class="placeholder">Equity curve unavailable. Generate <code>docs\data.js</code> with <code>.\scripts\run-all.ps1</code>.</div>
+          <div id="equityPlaceholder" class="placeholder">Equity curve unavailable. Generate <code>docs\data.js</code> with <code>bash scripts/run-all.sh</code> (Windows: <code>.\scripts\run-all.ps1</code>).</div>
           <div id="equityWrap" class="canvas-wrap tall" hidden><canvas id="equityChart"></canvas></div>
         </article>
 
         <article class="chart-card">
           <div class="card-head">
-            <div><h2>Feed→engine latency percentile curve</h2><p>Log-scale latency exposes the extreme tail beyond p99.</p></div>
+            <div><h2>Market update → applied action latency</h2><p>Feed arrival through book processing, strategy, risk, and order placement or cancellation.</p></div>
             <span class="badge">Tail risk</span>
           </div>
-          <div id="latencyPlaceholder" class="placeholder">Latency curve unavailable. Generate <code>docs\data.js</code> with <code>.\scripts\run-all.ps1</code>.</div>
+          <div id="latencyPlaceholder" class="placeholder">Latency curve unavailable. Generate <code>docs\data.js</code> with <code>bash scripts/run-all.sh</code> (Windows: <code>.\scripts\run-all.ps1</code>).</div>
           <div id="latencyWrap" class="canvas-wrap" hidden><canvas id="latencyChart"></canvas></div>
-          <div class="note">Negative P&amp;L is intentional: it demonstrates latency-driven adverse selection, where passive quotes are picked off as the market moves faster than position feedback. The post-only guard and hard inventory cap keep inventory bounded.</div>
+          <div class="note">Each sample ends after a new quote is placed or an existing order is canceled. Rejected orders and no-op cancels are excluded. Quotes and cancels from one snapshot each contribute a sample; snapshots are taken every 50 feed events.</div>
         </article>
       </div>
 
@@ -408,7 +408,7 @@
           <div class="card-head">
             <div><h2>Queue latency comparison</h2><p>p50 / p99 / p99.9 by synchronization mechanism.</p></div>
           </div>
-          <div id="queueLatencyPlaceholder" class="placeholder">Queue benchmark unavailable. Generate <code>docs\data.js</code> with <code>.\scripts\run-all.ps1</code>.</div>
+          <div id="queueLatencyPlaceholder" class="placeholder">Queue benchmark unavailable. Generate <code>docs\data.js</code> with <code>bash scripts/run-all.sh</code> (Windows: <code>.\scripts\run-all.ps1</code>).</div>
           <div id="queueLatencyWrap" class="canvas-wrap short" hidden><canvas id="queueLatencyChart"></canvas></div>
         </article>
 
@@ -416,7 +416,7 @@
           <div class="card-head">
             <div><h2>Queue throughput</h2><p>Million items per second across queue implementations.</p></div>
           </div>
-          <div id="queueThroughputPlaceholder" class="placeholder">Throughput benchmark unavailable. Generate <code>docs\data.js</code> with <code>.\scripts\run-all.ps1</code>.</div>
+          <div id="queueThroughputPlaceholder" class="placeholder">Throughput benchmark unavailable. Generate <code>docs\data.js</code> with <code>bash scripts/run-all.sh</code> (Windows: <code>.\scripts\run-all.ps1</code>).</div>
           <div id="queueThroughputWrap" class="canvas-wrap short" hidden><canvas id="queueThroughputChart"></canvas></div>
         </article>
       </aside>
@@ -433,6 +433,10 @@
 
       const metrics = window.QMM_METRICS && typeof window.QMM_METRICS === 'object' ? window.QMM_METRICS : null;
       const bench = window.QMM_BENCH && typeof window.QMM_BENCH === 'object' ? window.QMM_BENCH : null;
+      // Old data.js files contain feed-hop timings, which must never be shown
+      // as end-to-end results merely because the numeric fields match.
+      const reactionLatency = metrics && metrics.latency_ns &&
+        metrics.latency_ns.kind === 'market_to_action' ? metrics.latency_ns : null;
       const hasChart = typeof window.Chart === 'function';
       const css = getComputedStyle(document.documentElement);
       const color = (name) => css.getPropertyValue(name).trim();
@@ -443,7 +447,7 @@
       };
 
       const $ = (id) => document.getElementById(id);
-      const num = (v) => Number.isFinite(Number(v)) ? Number(v) : null;
+      const num = (v) => v !== null && v !== undefined && Number.isFinite(Number(v)) ? Number(v) : null;
       const fmt = (v, digits = 0) => {
         const n = num(v);
         return n === null ? '—' : new Intl.NumberFormat('en-US', { maximumFractionDigits: digits }).format(n);
@@ -488,8 +492,11 @@
         const physical = num(c.physical_cores ?? topo.physical_cores);
         const numa = num(c.numa_nodes);
         const smt = c.smt ?? topo.smt;
-        const tsc = num(c.tsc_cycles_per_ns ?? topo.tsc_cycles_per_ns);
+        const backend = c.clock_backend ?? topo.clock_backend;
+        const tsc = backend === 'monotonic_ns' ? null : num(c.tsc_cycles_per_ns ?? topo.tsc_cycles_per_ns);
         setText('machineSummary', [
+          c.platform ?? topo.platform ?? null,
+          backend === 'monotonic_ns' ? 'monotonic clock (ns)' : null,
           logical !== null ? `${logical} logical` : null,
           physical !== null ? `${physical} physical` : null,
           numa !== null ? `${numa} NUMA` : null,
@@ -500,16 +507,20 @@
           num(c.events) !== null ? `${fmt(c.events)} events` : null,
           num(c.offered_rate) !== null ? `${fmt(c.offered_rate)} offered/s` : null,
           c.paced !== undefined ? `paced ${c.paced ? 'on' : 'off'}` : null,
-          c.pinning !== undefined ? `pinning ${c.pinning ? 'on' : 'off'}` : null
+          c.pinned_stages !== undefined ? `${c.pinned_stages}/5 stages pinned` :
+            (c.pinning !== undefined ? `pinning ${c.pinning ? 'on' : 'off'}` : null)
         ].filter(Boolean).join(' · ') || '—');
       }
 
       function updateStats() {
-        const latency = metrics && metrics.latency_ns ? metrics.latency_ns : {};
+        const latency = reactionLatency || {};
         const throughput = metrics && metrics.throughput ? metrics.throughput : {};
         const pnl = metrics && metrics.pnl ? metrics.pnl : {};
         const risk = metrics && metrics.risk ? metrics.risk : {};
-        setText('kpiP50', fmt(latency.p50));
+        setText('kpiP50', latency.n > 0 ? fmt(latency.p50) : '—');
+        setText('latencyHint', reactionLatency
+          ? `${fmt(latency.n)} applied-action samples · ns`
+          : 'Regenerate report for end-to-end latency');
         setText('kpiThroughput', fmtFixed(throughput.achieved_mps, 2));
         setText('kpiFills', fmt(pnl.our_fills));
         setText('kpiPosition', fmt(pnl.final_position));
@@ -591,7 +602,17 @@
       }
 
       function renderLatencyCurve() {
-        const curve = metrics && metrics.latency_ns && Array.isArray(metrics.latency_ns.curve) ? metrics.latency_ns.curve : [];
+        if (!reactionLatency) {
+          setText('latencyPlaceholder', metrics && metrics.latency_ns
+            ? 'This saved report contains legacy or unsupported latency measurements. Run bash scripts/run-all.sh (Windows: scripts\\run-all.ps1) to generate end-to-end action latency.'
+            : 'End-to-end latency unavailable. Run bash scripts/run-all.sh (Windows: scripts\\run-all.ps1) to generate a report.');
+          return;
+        }
+        if (!(reactionLatency.n > 0)) {
+          setText('latencyPlaceholder', 'No orders or cancellations took effect with a valid latency sample in this run.');
+          return;
+        }
+        const curve = Array.isArray(reactionLatency.curve) ? reactionLatency.curve : [];
         const points = curve.map((p) => ({ x: String(p && p.p), y: num(p && p.ns) })).filter((p) => p.x !== 'undefined' && p.y > 0);
         if (!hasChart || points.length === 0) return;
         revealChart('latencyWrap', 'latencyPlaceholder');
@@ -599,7 +620,7 @@
           type: 'line',
           data: {
             labels: points.map((p) => p.x),
-            datasets: [{ label: 'Latency ns', data: points.map((p) => p.y), borderColor: palette.amber, backgroundColor: 'rgba(245,158,11,0.18)', borderWidth: 2, pointRadius: 4, pointHoverRadius: 6, tension: 0.18, fill: true }]
+            datasets: [{ label: 'Market-to-action latency ns', data: points.map((p) => p.y), borderColor: palette.amber, backgroundColor: 'rgba(245,158,11,0.18)', borderWidth: 2, pointRadius: 4, pointHoverRadius: 6, tension: 0.18, fill: true }]
           },
           options: chartOptions('Latency (ns, log scale)', true)
         });

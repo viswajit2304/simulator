@@ -24,21 +24,21 @@
 //                                    +--------+
 //
 //  CROSS-THREAD STATE (atomics, not locks)
-//    * g_position / g_equity : published by ANALYTICS, read by STRATEGY & RISK.
+//    * position: published by ENGINE; equity: published by ANALYTICS.
 //    * stage-done flags      : a clean cascading shutdown (each stage drains its
 //                              input fully before exiting, so no TRADES are lost
 //                              and P&L is exact).
 //
 //  RESULT RETURN (std::promise / std::future)
 //    * ANALYTICS returns the final P&L Stats to main via a std::promise.
-//    * ENGINE returns the feed->engine hop latency summary the same way.
+//    * ENGINE returns market-update-to-applied-action latency the same way.
 //
 //  SYSTEMS TECHNIQUES ON SHOW
 //    * Each stage is PINNED to its own physical core (CPU affinity) to keep
 //      caches warm and avoid scheduler migration jitter.
 //    * SPSC rings use cache-line padding to avoid false sharing.
-//    * The engine measures per-message queue latency with the TSC and reports
-//      p50/p99/p99.9 -- the numbers that actually matter in trading.
+//    * An original feed timestamp follows each quote/cancel through strategy
+//      and risk; the engine records latency after the action changes the book.
 // =============================================================================
 #include <atomic>
 #include <algorithm>
@@ -52,9 +52,6 @@
 #include <thread>
 #include <vector>
 
-#if defined(_MSC_VER)
-  #include <intrin.h>   // _mm_pause
-#endif
 
 // On Windows we opt the console into VT (ANSI escape) processing and UTF-8 so
 // the optional live TUI dashboard can redraw in place and use block-glyph
@@ -82,13 +79,17 @@ using namespace qmm;
 
 // -----------------------------------------------------------------------------
 // Pipeline message wrappers.
-// Each carries a TSC timestamp taken at enqueue time so a downstream stage can
-// measure how long the item spent travelling between threads (queue latency).
+// Preserve the triggering feed event's identity and timestamp through every
+// reaction hop. Never replace it with a strategy/risk enqueue timestamp.
 // -----------------------------------------------------------------------------
-struct FeedMsg  { md::OrderMsg order; std::uint64_t tsc; }; // feed  -> engine
-struct OrderMsgT{ md::OrderMsg order; std::uint64_t tsc; }; // risk  -> engine
-struct TopMsg   { md::BookTop  top;   std::uint64_t tsc; }; // engine-> strategy
-struct TradeMsg { md::Trade    trade; std::uint64_t tsc; }; // engine-> analytics
+struct ReactionOrigin {
+    std::uint64_t event_seq = 0;  // feed sequence; cancel IDs need not be unique
+    std::uint64_t tsc = 0;        // after pacing, before the first enqueue attempt
+};
+struct FeedMsg   { md::OrderMsg order; ReactionOrigin origin; };
+struct OrderMsgT { md::OrderMsg order; ReactionOrigin origin; };
+struct TopMsg    { md::BookTop  top;   ReactionOrigin origin; };
+struct TradeMsg  { md::Trade    trade; std::uint64_t tsc; };
 
 // Ring capacities (power of two, as SpscRing requires).
 constexpr std::size_t kRing = 1 << 16;
@@ -98,13 +99,15 @@ using OrderRing = core::SpscRing<OrderMsgT, kRing>;
 using TopRing   = core::SpscRing<TopMsg,   kRing>;
 using TradeRing = core::SpscRing<TradeMsg, kRing>;
 
-// Small POD returned by the engine describing the queue-latency distribution.
+// Per-applied-action reaction latency and coverage, returned by the engine.
 struct LatSummary {
     std::size_t   n    = 0;
+    std::uint64_t orders_applied = 0, cancels_applied = 0, cancel_noops = 0;
+    std::uint64_t snapshots_published = 0, snapshots_dropped = 0;
+    std::uint64_t invalid_clock_samples = 0;
     std::uint64_t p50  = 0, p99 = 0, p999 = 0, max = 0;
     double        mean = 0.0;
-    // A wider percentile curve (percentile -> latency ns) for the dashboard's
-    // "the tail explodes" chart. Populated alongside the headline numbers.
+    // Percentile -> nanoseconds, for the dashboard.
     std::vector<std::pair<double, std::uint64_t>> curve;
 };
 
@@ -119,8 +122,9 @@ struct LatSummary {
 static constexpr md::Qty kHardInventoryCap = 600;
 
 struct Shared {
-    // Published by analytics; read by strategy & risk. relaxed loads/stores are
-    // fine: these are hints/gates, not part of a data-publication handshake.
+    std::atomic<unsigned> pinned_stages{0}, pinning_failures{0}, priority_boosts{0};
+    // Engine publishes position, analytics publishes equity. Strategy and risk
+    // read these independent values; they are not a publication handshake.
     std::atomic<md::Qty> position{0};
     std::atomic<double>  equity{0.0};
     // Book mid, published by the ENGINE (the only stage with the live book).
@@ -134,6 +138,9 @@ struct Shared {
     // drained its input and will produce no more output, so the next stage can
     // safely finish once its own input is empty.
     std::atomic<bool> feed_done{false};
+    // Engine has drained the feed and will publish no more strategy snapshots.
+    // Separate from engine_done: the engine must still apply all responses.
+    std::atomic<bool> market_done{false};
     std::atomic<bool> engine_done{false};
     std::atomic<bool> strategy_done{false};
     std::atomic<bool> risk_done{false};
@@ -164,10 +171,9 @@ struct Shared {
     std::atomic<md::Price> best_ask{0};
     std::atomic<md::Qty>   bid_qty{0};
     std::atomic<md::Qty>   ask_qty{0};
-    // Exponentially-weighted moving average of feed->engine hand-off latency
-    // (ns). A cheap live proxy for the median that the dashboard can display
-    // without maintaining a full running histogram on the hot path.
-    std::atomic<double>    lat_ewma{0.0};
+    // EWMA of completed market-to-action latency (a mean, not a percentile).
+    std::atomic<double> lat_ewma{0.0};
+    std::atomic<std::uint64_t> latency_samples{0};
 };
 
 // How many feed events the engine processes between publishes of the shared
@@ -177,13 +183,18 @@ static constexpr std::uint64_t kProgressBatch = 4096;
 
 // Helper: pin the calling thread to a physical core (first logical CPU of the
 // Nth physical core), if pinning is enabled and that core exists.
-static void pin_stage(const core::Topology& topo, unsigned stage_index, bool pin) {
-    if (!pin) return;
+static void pin_stage(const core::Topology& topo, unsigned stage_index, bool pin, Shared& sh) {
+    if (!pin || !core::affinity_supported()) return;
     if (stage_index < topo.cores.size() &&
         !topo.cores[stage_index].logical_cpus.empty()) {
-        core::pin_current_thread_to_cpu(topo.cores[stage_index].logical_cpus[0]);
-        core::boost_current_thread_priority();
+        if (core::pin_current_thread_to_cpu(topo.cores[stage_index].logical_cpus[0])) {
+            sh.pinned_stages.fetch_add(1, std::memory_order_relaxed);
+            if (core::boost_current_thread_priority())
+                sh.priority_boosts.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
     }
+    sh.pinning_failures.fetch_add(1, std::memory_order_relaxed);
 }
 
 // Blocking push that still bails out if the whole pipeline is shutting down, so
@@ -192,7 +203,7 @@ template <typename Ring, typename T>
 static inline void push_blocking(Ring& r, const T& v, const std::atomic<bool>& abort) {
     while (!r.try_push(v)) {
         if (abort.load(std::memory_order_relaxed)) return;
-        _mm_pause();
+        core::cpu_relax();
     }
 }
 
@@ -203,14 +214,14 @@ static inline void push_blocking(Ring& r, const T& v, const std::atomic<bool>& a
 //  let the feed flood, the rings saturate and every measurement degenerates into
 //  "buffering delay" (and the cross-thread position feedback goes stale, breaking
 //  the control loop). So by default we pace the feed to a target events/second
-//  BELOW the pipeline's capacity, keeping queues shallow. That is exactly how you
-//  measure true hand-off latency: at a fixed offered load under saturation.
+//  BELOW the pipeline's capacity, keeping queues shallow. Reaction latency
+//  includes any queueing and scheduling delay at the selected offered load.
 //  Pass target_rate <= 0 to run unpaced (used to measure peak throughput).
 // =============================================================================
 static void run_feed(md::SyntheticFeed feed, FeedRing& out, Shared& sh,
                      const core::TscClock& clk, double target_rate,
                      const core::Topology& topo, bool pin) {
-    pin_stage(topo, 0, pin);
+    pin_stage(topo, 0, pin, sh);
 
     const bool paced = target_rate > 0.0;
     // How many TSC cycles should elapse between consecutive events.
@@ -219,6 +230,7 @@ static void run_feed(md::SyntheticFeed feed, FeedRing& out, Shared& sh,
     std::uint64_t next_tsc = core::rdtsc();
 
     md::OrderMsg m;
+    std::uint64_t event_seq = 0;
     while (feed.next(m)) {
         if (paced) {
             next_tsc += static_cast<std::uint64_t>(cycles_per_event);
@@ -228,9 +240,10 @@ static void run_feed(md::SyntheticFeed feed, FeedRing& out, Shared& sh,
             // spiking tail latency. Pacing should shape load, not create bursts.
             const std::uint64_t now = core::rdtsc();
             if (next_tsc < now) next_tsc = now;
-            else while (core::rdtsc() < next_tsc) _mm_pause();
+            else while (core::rdtsc() < next_tsc) core::cpu_relax();
         }
-        FeedMsg fm{m, core::rdtsc()};   // timestamp AT publish for latency calc
+        // Start the reaction clock before enqueue (including full-ring waits).
+        FeedMsg fm{m, {++event_seq, core::reaction_timestamp()}};
         push_blocking(out, fm, sh.feed_done /*abort stays false during feed*/);
     }
     sh.feed_done.store(true, std::memory_order_release);
@@ -246,10 +259,11 @@ static void run_engine(FeedRing& feed_in, OrderRing& order_in,
                        Shared& sh, const core::TscClock& clk,
                        std::promise<LatSummary> lat_promise,
                        const core::Topology& topo, bool pin) {
-    pin_stage(topo, 1, pin);
+    pin_stage(topo, 1, pin, sh);
 
     book::OrderBook ob;
     core::LatencyHistogram hist(1 << 20);
+    LatSummary s;
 
     // Trade sink: (1) update our REAL-TIME position immediately (the engine sees
     // every fill first, so it is the authoritative, zero-lag writer of
@@ -274,9 +288,22 @@ static void run_engine(FeedRing& feed_in, OrderRing& order_in,
 
     std::uint64_t since_top = 0;    // throttle counter for top snapshots
     std::uint64_t processed_local = 0; // engine-local feed-event tally (batched publish)
-    double lat_ewma_local = 0.0;    // engine-local latency EWMA (batched publish)
-    int idle = 0;                   // consecutive idle spins (for clean exit)
-    md::Ts last_ts = 0;
+    double lat_ewma_local = 0.0;
+
+    // Called only AFTER a new order rests or an existing order is removed.
+    // Rejections and no-op cancels do not represent an action taking effect.
+    auto record_reaction = [&](const ReactionOrigin& origin, std::uint64_t end) {
+        if (end < origin.tsc) {
+            ++s.invalid_clock_samples; // do not turn a clock reversal into zero
+            return;
+        }
+        const double ns = clk.cycles_to_ns(end - origin.tsc);
+        const bool first = hist.count() == 0;
+        hist.record(static_cast<std::uint64_t>(ns));
+        lat_ewma_local = first ? ns : lat_ewma_local * 0.995 + ns * 0.005;
+        sh.lat_ewma.store(lat_ewma_local, std::memory_order_relaxed);
+        sh.latency_samples.store(hist.count(), std::memory_order_relaxed);
+    };
 
     for (;;) {
         bool did_work = false;
@@ -286,7 +313,13 @@ static void run_engine(FeedRing& feed_in, OrderRing& order_in,
         while (order_in.try_pop(om)) {
             const md::OrderMsg& o = om.order;
             if (o.type == md::MsgType::Cancel) {
-                ob.cancel(o.id);
+                if (ob.cancel(o.id)) {
+                    const auto end = core::reaction_timestamp();
+                    ++s.cancels_applied;
+                    record_reaction(om.origin, end);
+                } else {
+                    ++s.cancel_noops;
+                }
             } else {
                 // ---------------------------------------------------------
                 // HARD INVENTORY CAP (zero-lag, engine-authoritative).
@@ -314,31 +347,18 @@ static void run_engine(FeedRing& feed_in, OrderRing& order_in,
                     sh.post_only_rejects.fetch_add(1, std::memory_order_relaxed);
                 } else {
                     ob.add_limit(o, sink);
+                    const auto end = core::reaction_timestamp();
+                    ++s.orders_applied;
+                    record_reaction(om.origin, end);
                 }
             }
             did_work = true;
         }
 
-        // (b) Drain market data from the feed, measuring queue latency.
+        // (b) Apply market data, carrying its origin into sampled snapshots.
         FeedMsg fm;
         while (feed_in.try_pop(fm)) {
-            // Cross-core __rdtsc reads can occasionally appear very slightly out
-            // of order (the counters are synchronised but not perfectly ordered
-            // w.r.t. surrounding instructions), which would make `now - fm.tsc`
-            // underflow to a garbage huge unsigned value. Guard against that so
-            // one bad sample can never corrupt the max/mean of the histogram.
-            const std::uint64_t now = core::rdtsc();
-            const std::uint64_t lat_cycles = (now > fm.tsc) ? (now - fm.tsc) : 0;
-            const double lat_ns = clk.cycles_to_ns(lat_cycles);
-            hist.record(static_cast<std::uint64_t>(lat_ns));
-            // Update a live latency EWMA (published in batches below). The first
-            // sample seeds it; thereafter a small alpha gives a smooth median-ish
-            // read that tracks the current regime without hot-path bookkeeping.
-            lat_ewma_local = (lat_ewma_local <= 0.0) ? lat_ns
-                                                     : lat_ewma_local * 0.995 + lat_ns * 0.005;
-
             const md::OrderMsg& o = fm.order;
-            last_ts = o.ts;
             if (o.type == md::MsgType::Cancel) ob.cancel(o.id);
             else                               ob.add_limit(o, sink);
 
@@ -348,7 +368,10 @@ static void run_engine(FeedRing& feed_in, OrderRing& order_in,
                 since_top = 0;
                 const md::BookTop t = ob.top(o.ts);
                 if (t.has_both()) {
-                    top_out.try_push(TopMsg{t, core::rdtsc()}); // ok to drop
+                    if (top_out.try_push(TopMsg{t, fm.origin}))
+                        ++s.snapshots_published;
+                    else
+                        ++s.snapshots_dropped;
                     // Publish the live mid for fair inventory marking downstream.
                     sh.mid_price.store((t.bid_price + t.ask_price) / 2,
                                        std::memory_order_relaxed);
@@ -364,40 +387,33 @@ static void run_engine(FeedRing& feed_in, OrderRing& order_in,
             // path stays clean and the latency numbers stay honest.
             if ((++processed_local & (kProgressBatch - 1)) == 0) {
                 sh.events_processed.store(processed_local, std::memory_order_relaxed);
-                sh.lat_ewma.store(lat_ewma_local, std::memory_order_relaxed);
             }
             did_work = true;
         }
 
-        if (did_work) { idle = 0; continue; }
-
-        // Nothing to do. Exit only once the feed is finished AND both of our
-        // inputs are empty for a sustained stretch (so no in-flight order is
-        // missed). A short settle window makes shutdown robust to races.
+        // Close the snapshot stream first, but keep consuming responses until
+        // strategy and risk have explicitly finished. No timed settle window:
+        // even a delayed final response must take effect and be measured.
         if (sh.feed_done.load(std::memory_order_acquire) &&
-            feed_in.size_approx() == 0 && order_in.size_approx() == 0) {
-            if (++idle > 100000) break;
-        } else {
-            idle = 0;
+            feed_in.size_approx() == 0) {
+            sh.market_done.store(true, std::memory_order_release);
         }
-        _mm_pause();
+        if (sh.market_done.load(std::memory_order_relaxed) &&
+            sh.risk_done.load(std::memory_order_acquire) &&
+            order_in.size_approx() == 0) break;
+        if (!did_work) core::cpu_relax();
     }
 
-    // Publish a final snapshot so late marks use a sane price, then report.
-    (void)last_ts;
     sh.events_processed.store(processed_local, std::memory_order_relaxed);
     sh.engine_done.store(true, std::memory_order_release);
 
-    LatSummary s;
     s.n    = hist.count();
     s.p50  = hist.percentile(50.0);
     s.p99  = hist.percentile(99.0);
     s.p999 = hist.percentile(99.9);
     s.max  = hist.max();
     s.mean = hist.mean();
-    // Wider percentile curve for the dashboard's tail-latency chart. These
-    // ranks visualise how the hand-off stays flat up to ~p95 then explodes in
-    // the tail once queues transiently build under load.
+    // Complete reaction-latency distribution, including delayed final actions.
     for (double p : {1.0, 10.0, 25.0, 50.0, 75.0, 90.0, 95.0, 99.0, 99.9, 99.99, 100.0})
         s.curve.emplace_back(p, hist.percentile(p));
     lat_promise.set_value(s);
@@ -408,31 +424,27 @@ static void run_engine(FeedRing& feed_in, OrderRing& order_in,
 // =============================================================================
 static void run_strategy(TopRing& top_in, OrderRing& risk_out /*to risk*/,
                          Shared& sh, const core::Topology& topo, bool pin) {
-    pin_stage(topo, 2, pin);
+    pin_stage(topo, 2, pin, sh);
     strategy::MarketMaker mm(strategy::MarketMaker::Params{});
-    int idle = 0;
 
     for (;;) {
         TopMsg tm;
-        bool did_work = false;
         while (top_in.try_pop(tm)) {
             const md::Qty pos = sh.position.load(std::memory_order_relaxed);
             auto q = mm.on_tick(tm.top, pos, tm.top.ts);
             // Push cancels first, then new quotes (blocking so the risk stage
             // never misses a cancel, which would strand a stale quote).
-            if (q.has_cancel_bid) push_blocking(risk_out, OrderMsgT{q.cancel_bid, core::rdtsc()}, sh.strategy_done);
-            if (q.has_cancel_ask) push_blocking(risk_out, OrderMsgT{q.cancel_ask, core::rdtsc()}, sh.strategy_done);
-            if (q.has_new_bid)    push_blocking(risk_out, OrderMsgT{q.new_bid,    core::rdtsc()}, sh.strategy_done);
-            if (q.has_new_ask)    push_blocking(risk_out, OrderMsgT{q.new_ask,    core::rdtsc()}, sh.strategy_done);
-            did_work = true;
+            if (q.has_cancel_bid) push_blocking(risk_out, OrderMsgT{q.cancel_bid, tm.origin}, sh.strategy_done);
+            if (q.has_cancel_ask) push_blocking(risk_out, OrderMsgT{q.cancel_ask, tm.origin}, sh.strategy_done);
+            if (q.has_new_bid)    push_blocking(risk_out, OrderMsgT{q.new_bid,    tm.origin}, sh.strategy_done);
+            if (q.has_new_ask)    push_blocking(risk_out, OrderMsgT{q.new_ask,    tm.origin}, sh.strategy_done);
         }
-        if (did_work) { idle = 0; continue; }
 
-        if (sh.engine_done.load(std::memory_order_acquire) &&
+        if (sh.market_done.load(std::memory_order_acquire) &&
             top_in.size_approx() == 0) {
-            if (++idle > 100000) break;
-        } else idle = 0;
-        _mm_pause();
+            break;
+        }
+        core::cpu_relax();
     }
     sh.strategy_done.store(true, std::memory_order_release);
 }
@@ -442,13 +454,11 @@ static void run_strategy(TopRing& top_in, OrderRing& risk_out /*to risk*/,
 // =============================================================================
 static void run_risk(OrderRing& risk_in, OrderRing& engine_out,
                      Shared& sh, const core::Topology& topo, bool pin) {
-    pin_stage(topo, 3, pin);
+    pin_stage(topo, 3, pin, sh);
     risk::RiskEngine risk(risk::RiskEngine::Limits{});
-    int idle = 0;
 
     for (;;) {
         OrderMsgT om;
-        bool did_work = false;
         while (risk_in.try_pop(om)) {
             // Refresh risk's view of our exposure from the published atomics.
             const md::Qty pos = sh.position.load(std::memory_order_relaxed);
@@ -458,25 +468,16 @@ static void run_risk(OrderRing& risk_in, OrderRing& engine_out,
                 if (ok) sh.risk_approved.fetch_add(1, std::memory_order_relaxed);
                 else    sh.risk_rejects.fetch_add(1, std::memory_order_relaxed);
             }
-            // Forward approved orders BACK to the engine (the pipeline's one
-            // feedback edge). The abort flag must be the CONSUMER's done-flag
-            // (engine_done), NOT our own: the engine can finish and exit while
-            // we are still draining a backlog of quotes, and if we passed our
-            // own risk_done here (always false inside this loop) a full
-            // order_ring would spin forever and hang shutdown at join(). With
-            // engine_done, once the engine is gone we simply drop these late
-            // quotes -- harmless, since post-only/hard-cap mean they would only
-            // rest or be rejected, never a lost trade.
+            // Preserve the origin through the risk hop. The engine stays alive
+            // until risk_done, so late approved actions are drained as well.
             if (ok) push_blocking(engine_out, om, sh.engine_done);
-            did_work = true;
         }
-        if (did_work) { idle = 0; continue; }
 
         if (sh.strategy_done.load(std::memory_order_acquire) &&
             risk_in.size_approx() == 0) {
-            if (++idle > 100000) break;
-        } else idle = 0;
-        _mm_pause();
+            break;
+        }
+        core::cpu_relax();
     }
     sh.risk_done.store(true, std::memory_order_release);
 }
@@ -488,7 +489,7 @@ static void run_risk(OrderRing& risk_in, OrderRing& engine_out,
 static void run_analytics(TradeRing& trade_in, Shared& sh,
                           std::promise<analytics::PnLTracker::Stats> stats_promise,
                           const core::Topology& topo, bool pin) {
-    pin_stage(topo, 4, pin);
+    pin_stage(topo, 4, pin, sh);
     analytics::PnLTracker pnl;
     md::Price last_price = 100'000;   // fallback mid until first trade seen
     std::uint64_t seen = 0;
@@ -523,7 +524,7 @@ static void run_analytics(TradeRing& trade_in, Shared& sh,
             trade_in.size_approx() == 0) {
             if (++idle > 100000) break;
         } else idle = 0;
-        _mm_pause();
+        core::cpu_relax();
     }
 
     // Final mark at the last published mid (fair) for the closing P&L snapshot.
@@ -663,11 +664,13 @@ static void run_dashboard(const Shared& sh, std::size_t num_events,
             line(b);
         }
         {
-            // Live feed->engine latency (EWMA proxy for p50) -- colour by regime.
-            const char* lcol = lat_live < 300 ? GR : (lat_live < 2000 ? YL : RD);
             char b[256];
-            std::snprintf(b, sizeof b, "  latency     %s%7.0f ns%s  (live EWMA, feed->engine hand-off)",
-                          lcol, lat_live, RST);
+            if (sh.latency_samples.load(std::memory_order_relaxed) == 0) {
+                std::snprintf(b, sizeof b, "  latency     waiting for an applied order or cancellation");
+            } else {
+                std::snprintf(b, sizeof b, "  latency     %s%7.0f ns%s  (live EWMA, market->applied action)",
+                              CY, lat_live, RST);
+            }
             line(b);
         }
         line("");
@@ -764,16 +767,25 @@ static void write_metrics_json(const std::string& path, const core::Topology& to
 
     f << "{\n";
     f << "  \"kind\": \"qmm_sim\",\n";
+    f << "  \"schema_version\": 2,\n";
     f << "  \"config\": {"
       << " \"events\": " << num_events
       << ", \"offered_rate\": " << (long long)(rate > 0 ? rate : 0)
       << ", \"paced\": " << (rate > 0 ? "true" : "false")
-      << ", \"pinning\": " << (pin ? "true" : "false")
+      << ", \"platform\": \"" << core::platform_name() << "\""
+      << ", \"pinning_requested\": " << (pin ? "true" : "false")
+      << ", \"affinity_supported\": " << (core::affinity_supported() ? "true" : "false")
+      << ", \"pinning\": " << (sh.pinned_stages.load() == 5 ? "true" : "false")
+      << ", \"pinned_stages\": " << sh.pinned_stages.load()
+      << ", \"pinning_failures\": " << sh.pinning_failures.load()
+      << ", \"priority_boosts\": " << sh.priority_boosts.load()
       << ", \"logical\": " << core::hardware_threads()
       << ", \"physical_cores\": " << topo.cores.size()
       << ", \"numa_nodes\": " << topo.numa_nodes
       << ", \"smt\": " << (topo.smt_enabled() ? "true" : "false")
-      << ", \"tsc_cycles_per_ns\": " << clk.cycles_per_ns()
+      << ", \"clock_backend\": \"" << core::clock_backend() << "\""
+      << ", \"clock_ticks_per_ns\": " << clk.cycles_per_ns()
+      << ", \"tsc_cycles_per_ns\": " << (core::uses_hardware_tsc() ? std::to_string(clk.cycles_per_ns()) : "null")
       << ", \"hard_inventory_cap\": " << (long long)kHardInventoryCap
       << " },\n";
     f << "  \"throughput\": {"
@@ -782,7 +794,17 @@ static void write_metrics_json(const std::string& path, const core::Topology& to
       << ", \"achieved_mps\": " << (num_events / secs / 1e6)
       << " },\n";
     f << "  \"latency_ns\": {"
-      << " \"n\": " << lat.n
+      << " \"kind\": \"market_to_action\""
+      << ", \"sample_unit\": \"applied_action\""
+      << ", \"start\": \"feed_before_enqueue\""
+      << ", \"end\": \"engine_after_book_change\""
+      << ", \"n\": " << lat.n
+      << ", \"orders_applied\": " << lat.orders_applied
+      << ", \"cancels_applied\": " << lat.cancels_applied
+      << ", \"cancel_noops\": " << lat.cancel_noops
+      << ", \"snapshots_published\": " << lat.snapshots_published
+      << ", \"snapshots_dropped\": " << lat.snapshots_dropped
+      << ", \"invalid_clock_samples\": " << lat.invalid_clock_samples
       << ", \"p50\": " << lat.p50
       << ", \"p99\": " << lat.p99
       << ", \"p999\": " << lat.p999
@@ -831,6 +853,7 @@ static void write_metrics_json(const std::string& path, const core::Topology& to
 // =============================================================================
 //  main : configure, launch the pinned pipeline, collect results via futures.
 // =============================================================================
+#ifndef QMM_SIM_NO_MAIN
 int main(int argc, char** argv) {
     // ---- Tiny command-line parsing ----
     std::size_t num_events = 2'000'000;
@@ -857,9 +880,12 @@ int main(int argc, char** argv) {
     std::printf("=== quant-mm-sim pipeline ===\n");
     std::printf("logical=%u physical_cores=%zu numa=%u smt=%d | pinning=%s | events=%zu | offered_rate=%s\n",
                 core::hardware_threads(), topo.cores.size(), topo.numa_nodes,
-                (int)topo.smt_enabled(), pin ? "on" : "off", num_events,
+                (int)topo.smt_enabled(), (pin && core::affinity_supported()) ? "requested" : "off", num_events,
                 rate > 0 ? (std::to_string((long long)rate) + "/s").c_str() : "unpaced");
-    std::printf("tsc calibrated at %.3f cycles/ns\n\n", clk.cycles_per_ns());
+    std::printf("platform=%s | clock=%s (%.3f ticks/ns)\n", core::platform_name(), core::clock_backend(), clk.cycles_per_ns());
+    if (pin && !core::affinity_supported())
+        std::printf("CPU pinning is unavailable on this platform; using the OS scheduler.\n");
+    std::printf("\n");
 
     // ---- Allocate the rings on the heap (they are large) ----
     auto feed_ring  = std::make_unique<FeedRing>();
@@ -917,6 +943,9 @@ int main(int argc, char** argv) {
     const std::uint64_t t_end = core::now_ns();
     const double secs = (t_end - t_start) / 1e9;
 
+    std::printf("placement: %u/5 stages pinned, %u placement failures, %u priority boosts\n\n",
+                sh.pinned_stages.load(), sh.pinning_failures.load(), sh.priority_boosts.load());
+
     // ---- Report ----
     std::printf("--- throughput ---\n");
     std::printf("  processed %zu feed events in %.3f s  (%.2f M events/s achieved)\n",
@@ -927,10 +956,19 @@ int main(int argc, char** argv) {
     else
         std::printf("\n");
 
-    std::printf("--- feed->engine hand-off latency (ns) ---\n");
+    std::printf("--- end-to-end market->applied-action latency (ns) ---\n");
     std::printf("  n=%zu  p50=%llu  p99=%llu  p99.9=%llu  max=%llu  mean=%.1f\n\n",
                 lat.n, (unsigned long long)lat.p50, (unsigned long long)lat.p99,
                 (unsigned long long)lat.p999, (unsigned long long)lat.max, lat.mean);
+
+    std::printf("  samples are applied actions, not feed events; start=feed enqueue attempt, end=book change\n");
+    std::printf("  orders_applied=%llu  cancels_applied=%llu  cancel_noops=%llu\n",
+                (unsigned long long)lat.orders_applied, (unsigned long long)lat.cancels_applied,
+                (unsigned long long)lat.cancel_noops);
+    std::printf("  snapshots_published=%llu  snapshots_dropped=%llu  invalid_clock_samples=%llu\n\n",
+                (unsigned long long)lat.snapshots_published, (unsigned long long)lat.snapshots_dropped,
+                (unsigned long long)lat.invalid_clock_samples);
+    if (lat.n == 0) std::printf("  No applied-action latency samples were recorded.\n\n");
 
     std::printf("--- market-making P&L ---\n");
     std::printf("  our_fills=%llu  final_position=%lld\n",
@@ -955,3 +993,4 @@ int main(int argc, char** argv) {
     }
     return 0;
 }
+#endif // QMM_SIM_NO_MAIN

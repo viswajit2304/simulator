@@ -1,5 +1,8 @@
 # quant-mm-sim — Systems Performance Concepts
 
+> The examples in this primer describe the original Windows/x86 implementation.
+> For current Linux and macOS behavior and commands, see [README](../README.md) and [DESIGN](DESIGN.md).
+
 > **Audience:** A quant/HFT firm reviewer who wants to understand *why* every design decision in this simulator exists, not just *what* it does.  
 > **Tone:** Precise but approachable. Analogies before equations.
 

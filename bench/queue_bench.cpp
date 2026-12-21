@@ -33,6 +33,7 @@
 //   * The TSC->ns ratio is calibrated once up front (see TscClock).
 //   * A warm-up phase (not measured) pages memory in and warms caches.
 // =============================================================================
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -93,15 +94,16 @@ constexpr int kWarmup   = 20'000;    // discarded warm-up iterations
 
 // Pick two DISTINCT physical cores so we measure true cross-core hand-off and
 // never accidentally place both threads on two SMT siblings of one core.
-struct CorePair { unsigned a_cpu; unsigned b_cpu; };
+struct CorePair { unsigned a_cpu; unsigned b_cpu; bool pin; };
+std::atomic<unsigned> pinning_failures{0};
 
 CorePair choose_cores(const Topology& topo) {
-    if (topo.cores.size() >= 2 &&
+    if (affinity_supported() && topo.mapping_known && topo.cores.size() >= 2 &&
         !topo.cores[0].logical_cpus.empty() &&
         !topo.cores[1].logical_cpus.empty()) {
-        return { topo.cores[0].logical_cpus[0], topo.cores[1].logical_cpus[0] };
+        return { topo.cores[0].logical_cpus[0], topo.cores[1].logical_cpus[0], true };
     }
-    return { 0, 1 };   // fallback if topology discovery came up short
+    return { 0, 0, false }; // no fabricated placement on unsupported/restricted hosts
 }
 
 // -----------------------------------------------------------------------------
@@ -136,7 +138,8 @@ LatRow pingpong_locked(const char* label, const CorePair& cores, const TscClock&
 
     // Responder: echo every request straight back.
     std::thread responder([&] {
-        pin_current_thread_to_cpu(cores.b_cpu);
+        ScopedAffinity binding(cores.b_cpu, cores.pin);
+        if (cores.pin && !binding.pinned()) pinning_failures.fetch_add(1);
         for (int i = 0; i < kPingPong + kWarmup; ++i) {
             Msg m;
             while (!a2b.try_pop(m)) { /* spin */ }
@@ -145,13 +148,14 @@ LatRow pingpong_locked(const char* label, const CorePair& cores, const TscClock&
     });
 
     // Initiator: send, wait for the echo, record the round-trip.
-    pin_current_thread_to_cpu(cores.a_cpu);
+    ScopedAffinity binding(cores.a_cpu, cores.pin);
+    if (cores.pin && !binding.pinned()) pinning_failures.fetch_add(1);
     for (int i = 0; i < kPingPong + kWarmup; ++i) {
-        const std::uint64_t t0 = rdtsc();
+        const std::uint64_t t0 = reaction_timestamp();
         a2b.push(Msg{ (std::uint64_t)i, t0 });
         Msg echo;
         while (!b2a.try_pop(echo)) { /* spin */ }
-        const std::uint64_t rt = rdtsc() - t0;
+        const std::uint64_t rt = reaction_timestamp() - t0;
         if (i >= kWarmup)
             hist.record((std::uint64_t)(clk.cycles_to_ns(rt) / 2.0));  // one-way
     }
@@ -166,7 +170,8 @@ LatRow pingpong_spsc(const char* label, const CorePair& cores, const TscClock& c
     LatencyHistogram hist(kPingPong);
 
     std::thread responder([&] {
-        pin_current_thread_to_cpu(cores.b_cpu);
+        ScopedAffinity binding(cores.b_cpu, cores.pin);
+        if (cores.pin && !binding.pinned()) pinning_failures.fetch_add(1);
         for (int i = 0; i < kPingPong + kWarmup; ++i) {
             Msg m;
             while (!a2b.try_pop(m)) { /* spin */ }
@@ -174,13 +179,14 @@ LatRow pingpong_spsc(const char* label, const CorePair& cores, const TscClock& c
         }
     });
 
-    pin_current_thread_to_cpu(cores.a_cpu);
+    ScopedAffinity binding(cores.a_cpu, cores.pin);
+    if (cores.pin && !binding.pinned()) pinning_failures.fetch_add(1);
     for (int i = 0; i < kPingPong + kWarmup; ++i) {
-        const std::uint64_t t0 = rdtsc();
+        const std::uint64_t t0 = reaction_timestamp();
         while (!a2b.try_push(Msg{ (std::uint64_t)i, t0 })) { /* spin */ }
         Msg echo;
         while (!b2a.try_pop(echo)) { /* spin */ }
-        const std::uint64_t rt = rdtsc() - t0;
+        const std::uint64_t rt = reaction_timestamp() - t0;
         if (i >= kWarmup)
             hist.record((std::uint64_t)(clk.cycles_to_ns(rt) / 2.0));
     }
@@ -195,12 +201,14 @@ template <typename Lock>
 double stream_locked(const CorePair& cores) {
     LockedChannel<Lock> ch;
     std::thread consumer([&] {
-        pin_current_thread_to_cpu(cores.b_cpu);
+        ScopedAffinity binding(cores.b_cpu, cores.pin);
+        if (cores.pin && !binding.pinned()) pinning_failures.fetch_add(1);
         int got = 0;
         while (got < kStream) { Msg m; if (ch.try_pop(m)) ++got; }
     });
     const std::uint64_t t0 = now_ns();
-    pin_current_thread_to_cpu(cores.a_cpu);
+    ScopedAffinity binding(cores.a_cpu, cores.pin);
+    if (cores.pin && !binding.pinned()) pinning_failures.fetch_add(1);
     for (int i = 0; i < kStream; ++i) ch.push(Msg{ (std::uint64_t)i, 0 });
     consumer.join();
     return kStream / ((now_ns() - t0) / 1e9) / 1e6;   // M items/s
@@ -209,12 +217,14 @@ double stream_locked(const CorePair& cores) {
 double stream_spsc(const CorePair& cores) {
     SpscRing<Msg, 1024> ring;
     std::thread consumer([&] {
-        pin_current_thread_to_cpu(cores.b_cpu);
+        ScopedAffinity binding(cores.b_cpu, cores.pin);
+        if (cores.pin && !binding.pinned()) pinning_failures.fetch_add(1);
         int got = 0;
         while (got < kStream) { Msg m; if (ring.try_pop(m)) ++got; }
     });
     const std::uint64_t t0 = now_ns();
-    pin_current_thread_to_cpu(cores.a_cpu);
+    ScopedAffinity binding(cores.a_cpu, cores.pin);
+    if (cores.pin && !binding.pinned()) pinning_failures.fetch_add(1);
     for (int i = 0; i < kStream; ++i)
         while (!ring.try_push(Msg{ (std::uint64_t)i, 0 })) { /* spin */ }
     consumer.join();
@@ -235,9 +245,14 @@ static void write_bench_json(const std::string& path, const Topology& topo,
     f << "  \"topology\": {"
       << " \"physical_cores\": " << topo.cores.size()
       << ", \"smt\": " << (topo.smt_enabled() ? "true" : "false")
-      << ", \"a_cpu\": " << cores.a_cpu
-      << ", \"b_cpu\": " << cores.b_cpu
-      << ", \"tsc_cycles_per_ns\": " << clk.cycles_per_ns()
+      << ", \"pinning\": " << (cores.pin && pinning_failures.load() == 0 ? "true" : "false")
+      << ", \"pinning_failures\": " << pinning_failures.load()
+      << ", \"platform\": \"" << platform_name() << "\""
+      << ", \"a_cpu\": " << (cores.pin ? std::to_string(cores.a_cpu) : "null")
+      << ", \"b_cpu\": " << (cores.pin ? std::to_string(cores.b_cpu) : "null")
+      << ", \"clock_backend\": \"" << clock_backend() << "\""
+      << ", \"clock_ticks_per_ns\": " << clk.cycles_per_ns()
+      << ", \"tsc_cycles_per_ns\": " << (uses_hardware_tsc() ? std::to_string(clk.cycles_per_ns()) : "null")
       << " },\n";
     f << "  \"latency_ns\": [\n";
     for (std::size_t i = 0; i < lat.size(); ++i) {
@@ -269,10 +284,11 @@ int main(int argc, char** argv) {
     const TscClock clk = TscClock::calibrate();
 
     std::printf("=== queue_bench : mutex vs spinlock vs lock-free SPSC ===\n");
-    std::printf("physical_cores=%zu smt=%d | thread_A_cpu=%u thread_B_cpu=%u\n",
+    std::printf("physical_cores=%zu smt=%d | placement=%s\n",
                 topo.cores.size(), topo.smt_enabled() ? 1 : 0,
-                cores.a_cpu, cores.b_cpu);
-    std::printf("tsc calibrated at %.3f cycles/ns\n\n", clk.cycles_per_ns());
+                cores.pin ? "two physical cores requested" : "OS scheduler (pinning unavailable or insufficient cores)");
+    if (cores.pin) std::printf("requested CPUs: A=%u B=%u\n", cores.a_cpu, cores.b_cpu);
+    std::printf("clock=%s (%.3f ticks/ns)\n\n", clock_backend(), clk.cycles_per_ns());
 
     // (A) One-way hand-off latency (ping-pong, only one message in flight).
     std::printf("--- one-way hand-off latency (ping-pong, %d samples) ---\n", kPingPong);
@@ -296,6 +312,7 @@ int main(int argc, char** argv) {
                 "syscall whenever it must sleep/wake a thread, which inflates its\n"
                 "p99/p99.9 tail even when its average looks acceptable.\n");
 
+    std::printf("\nCPU placement failures: %u\n", pinning_failures.load());
     if (!json_out.empty())
         write_bench_json(json_out, topo, cores, clk, lat, tput);
     return 0;

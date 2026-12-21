@@ -7,11 +7,8 @@
 #   * The reusable low-latency building blocks live in an INTERFACE (header-only)
 #     library called `qmm_core`. Header-only keeps the hot-path code inlinable and
 #     lets the app, benchmarks and tests all share the exact same definitions.
-#   * We target C++20: MSVC 19.5x supports it fully, and every concept we need
-#     (std::atomic, std::jthread, concepts, <bit>) is available without relying on
-#     bleeding-edge C++23-only features.
-#   * Build with the bundled Ninja generator from a `vcvars64` shell (see
-#     scripts/build.ps1 which sets that environment up for you).
+#   * C++20 with GCC/Clang on Linux, AppleClang on macOS, or MSVC on Windows.
+#   * scripts/build.sh and scripts/build.ps1 provide platform build entry points.
 # =============================================================================
 cmake_minimum_required(VERSION 3.20)
 
@@ -48,6 +45,11 @@ endif()
 add_library(qmm_core INTERFACE)
 target_include_directories(qmm_core INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(qmm_core INTERFACE cxx_std_20)
+find_package(Threads REQUIRED)
+target_link_libraries(qmm_core INTERFACE Threads::Threads)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(qmm_core INTERFACE _GNU_SOURCE)
+endif()
 
 # =============================================================================
 #  Executables
@@ -78,4 +80,14 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_tests.cpp)
     add_executable(qmm_tests tests/run_tests.cpp)
     target_link_libraries(qmm_tests PRIVATE qmm_core)
     add_test(NAME qmm_tests COMMAND qmm_tests)
+
+    add_executable(qmm_pipeline_tests tests/pipeline_tests.cpp)
+    target_link_libraries(qmm_pipeline_tests PRIVATE qmm_core)
+    add_test(NAME qmm_pipeline_tests COMMAND qmm_pipeline_tests)
+    set_tests_properties(qmm_pipeline_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qmm_platform_tests tests/platform_tests.cpp)
+    target_link_libraries(qmm_platform_tests PRIVATE qmm_core)
+    add_test(NAME qmm_platform_tests COMMAND qmm_platform_tests)
+    set_tests_properties(qmm_platform_tests PROPERTIES TIMEOUT 15)
 endif()

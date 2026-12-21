@@ -41,6 +41,8 @@ using namespace qmm::core;
 
 namespace {
 
+std::atomic<unsigned> pinning_failures{0};
+
 struct Msg { std::uint64_t seq = 0; std::uint64_t tsc = 0; };
 
 constexpr int kPingPong = 200'000;
@@ -57,7 +59,8 @@ LatencyHistogram pingpong(unsigned a_cpu, unsigned b_cpu, bool pin,
     LatencyHistogram hist(kPingPong);
 
     std::thread responder([&] {
-        if (pin) pin_current_thread_to_cpu(b_cpu);
+        ScopedAffinity binding(b_cpu, pin);
+        if (pin && !binding.pinned()) pinning_failures.fetch_add(1);
         for (int i = 0; i < kPingPong + kWarmup; ++i) {
             Msg m;
             while (!a2b.try_pop(m)) { /* spin */ }
@@ -65,13 +68,14 @@ LatencyHistogram pingpong(unsigned a_cpu, unsigned b_cpu, bool pin,
         }
     });
 
-    if (pin) pin_current_thread_to_cpu(a_cpu);
+    ScopedAffinity binding(a_cpu, pin);
+    if (pin && !binding.pinned()) pinning_failures.fetch_add(1);
     for (int i = 0; i < kPingPong + kWarmup; ++i) {
-        const std::uint64_t t0 = rdtsc();
+        const std::uint64_t t0 = reaction_timestamp();
         while (!a2b.try_push(Msg{ (std::uint64_t)i, t0 })) { /* spin */ }
         Msg echo;
         while (!b2a.try_pop(echo)) { /* spin */ }
-        const std::uint64_t rt = rdtsc() - t0;
+        const std::uint64_t rt = reaction_timestamp() - t0;
         if (i >= kWarmup)
             hist.record((std::uint64_t)(clk.cycles_to_ns(rt) / 2.0));
     }
@@ -85,7 +89,7 @@ LatencyHistogram pingpong(unsigned a_cpu, unsigned b_cpu, bool pin,
 constexpr long long kBumps = 50'000'000;   // increments per thread
 
 // SHARED LINE: two atomics packed next to each other -> same 64B cache line.
-struct SharedLine {
+struct alignas(kCacheLineSize) SharedLine {
     std::atomic<long long> a{0};
     std::atomic<long long> b{0};
 };
@@ -100,15 +104,17 @@ struct PaddedLine {
 // elapsed seconds. Takes the two atomics by reference so the SAME routine drives
 // both the shared-line and the padded layouts (a fair, apples-to-apples test).
 double hammer(std::atomic<long long>& x, std::atomic<long long>& y,
-              unsigned cpu_x, unsigned cpu_y) {
+              unsigned cpu_x, unsigned cpu_y, bool pin) {
     const std::uint64_t t0 = now_ns();
     std::thread tx([&] {
-        pin_current_thread_to_cpu(cpu_x);
+        ScopedAffinity binding(cpu_x, pin);
+        if (pin && !binding.pinned()) pinning_failures.fetch_add(1);
         for (long long i = 0; i < kBumps; ++i)
             x.fetch_add(1, std::memory_order_relaxed);
     });
     std::thread ty([&] {
-        pin_current_thread_to_cpu(cpu_y);
+        ScopedAffinity binding(cpu_y, pin);
+        if (pin && !binding.pinned()) pinning_failures.fetch_add(1);
         for (long long i = 0; i < kBumps; ++i)
             y.fetch_add(1, std::memory_order_relaxed);
     });
@@ -127,8 +133,10 @@ int main() {
                 topo.cores.size(), topo.smt_enabled() ? 1 : 0, topo.numa_nodes);
 
     // Two distinct physical cores (first logical CPU of core 0 and core 1).
-    unsigned p0 = 0, p1 = 1;
-    if (topo.cores.size() >= 2) {
+    unsigned p0 = 0, p1 = 0;
+    const bool can_pin = affinity_supported() && topo.mapping_known && topo.cores.size() >= 2 &&
+                         !topo.cores[0].logical_cpus.empty() && !topo.cores[1].logical_cpus.empty();
+    if (can_pin) {
         p0 = topo.cores[0].logical_cpus.front();
         p1 = topo.cores[1].logical_cpus.front();
     }
@@ -137,13 +145,14 @@ int main() {
     // Experiment 1: pinned vs unpinned.
     // -------------------------------------------------------------------------
     std::printf("--- Experiment 1: thread pinning on vs off (SPSC ping-pong) ---\n");
-    LatencyHistogram pinned   = pingpong(p0, p1, /*pin=*/true,  clk);
-    LatencyHistogram unpinned = pingpong(p0, p1, /*pin=*/false, clk);
-    pinned.print_summary("pinned (2 cores)");
-    unpinned.print_summary("unpinned (OS free)");
-    std::printf("  -> On an idle machine the gap is modest (few migrations occur), but under\n"
-                "     load pinning keeps caches hot and avoids migration jitter, tightening\n"
-                "     the tail where it matters most.\n\n");
+    if (can_pin) {
+        LatencyHistogram pinned = pingpong(p0, p1, true, clk);
+        LatencyHistogram unpinned = pingpong(p0, p1, false, clk);
+        pinned.print_summary("pinned (2 cores)");
+        unpinned.print_summary("unpinned (OS free)");
+    } else {
+        std::printf("  Skipped: exact CPU affinity or two mapped physical cores unavailable.\n\n");
+    }
 
     // -------------------------------------------------------------------------
     // Experiment 2: SMT siblings vs distinct cores (only if SMT is present).
@@ -159,7 +168,7 @@ int main() {
             break;
         }
     }
-    if (have_siblings) {
+    if (can_pin && have_siblings) {
         LatencyHistogram siblings = pingpong(s0, s1, /*pin=*/true, clk);
         LatencyHistogram distinct = pingpong(p0, p1, /*pin=*/true, clk);
         std::printf("  (SMT siblings = logical CPUs %u & %u on ONE physical core)\n", s0, s1);
@@ -172,21 +181,23 @@ int main() {
                     "     assume: the right placement depends on whether you are latency- or\n"
                     "     throughput-bound.\n\n");
     } else {
-        std::printf("  SMT not detected on this machine; skipping.\n\n");
+        std::printf("  SMT placement comparison unavailable; skipping.\n\n");
     }
 
     // -------------------------------------------------------------------------
     // Experiment 3: false sharing.
     // -------------------------------------------------------------------------
     std::printf("--- Experiment 3: false sharing (2 threads, %lld bumps each) ---\n", kBumps);
+    if (!can_pin) std::printf("  Using OS scheduling; CPU placement is uncontrolled.\n");
     SharedLine shared;
     PaddedLine padded;
-    const double t_shared = hammer(shared.a, shared.b, p0, p1);
-    const double t_padded = hammer(padded.a.value, padded.b.value, p0, p1);
+    const double t_shared = hammer(shared.a, shared.b, p0, p1, can_pin);
+    const double t_padded = hammer(padded.a.value, padded.b.value, p0, p1, can_pin);
     std::printf("  same cache line (false sharing) : %.3f s\n", t_shared);
     std::printf("  padded to separate lines        : %.3f s\n", t_padded);
     if (t_padded > 0.0)
         std::printf("  -> Padding is %.2fx faster: the shared line ping-pongs between cores.\n",
                     t_shared / t_padded);
+    std::printf("  CPU placement failures: %u\n", pinning_failures.load());
     return 0;
 }

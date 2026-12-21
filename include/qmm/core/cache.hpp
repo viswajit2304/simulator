@@ -27,11 +27,15 @@
 
 namespace qmm::core {
 
-// The size of a cache line in bytes on x86-64 (Intel & AMD). We hard-code 64
-// rather than using std::hardware_destructive_interference_size because MSVC
-// emits a warning about that constant's ABI stability, and 64 is correct for
-// every x86-64 CPU we target (including this AMD EPYC).
+// Separation for independently written fields: 64 on x86, conservatively 128
+// on ARM64. Keep a stable layout within each architecture, without compiler-
+// dependent std::hardware_destructive_interference_size ABI warnings.
+#if defined(__aarch64__) || defined(_M_ARM64)
+// Conservative ARM64 separation; Apple Silicon has 128-byte cache lines.
+inline constexpr std::size_t kCacheLineSize = 128;
+#else
 inline constexpr std::size_t kCacheLineSize = 64;
+#endif
 
 // -----------------------------------------------------------------------------
 // CachePadded<T>
